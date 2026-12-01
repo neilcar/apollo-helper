@@ -1,0 +1,94 @@
+# Test, build, sign with Developer ID, notarize and staple ApolloHelper.app.
+# Pull requests only test and build (ad-hoc); signing needs the repo secrets:
+#   DEVELOPER_ID_P12_BASE64   Developer ID Application cert + key (.p12, base64)
+#   DEVELOPER_ID_P12_PASSWORD its password
+#   NOTARY_KEY_P8_BASE64      App Store Connect API key (.p8, base64)
+#   NOTARY_KEY_ID, NOTARY_ISSUER_ID
+# A v* tag publishes the notarized zip as a GitHub release (install.sh --release).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    permissions:
+      contents: write   # release on tags
+    env:
+      SIGN: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: tests/run_tests.sh
+
+      - name: Import Developer ID certificate
+        if: env.SIGN == 'true'
+        env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass=$(openssl rand -hex 24)
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$kc_pass" "$kc" >/dev/null
+          # shellcheck disable=SC2046  # split on purpose: re-add the existing keychains
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          id=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          [[ -n "$id" ]] || { echo "no Developer ID Application identity in the .p12"; exit 1; }
+          echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Notarize and staple
+        if: env.SIGN == 'true'
+        env:
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/notary.p8"
+          echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$key"
+          ditto -c -k --keepParent ApolloHelper.app "$RUNNER_TEMP/submit.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/submit.zip" \
+            --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m
+          rm "$key"
+          xcrun stapler staple ApolloHelper.app
+          spctl --assess --type execute --verbose=2 ApolloHelper.app
+
+      - name: Package
+        run: |
+          ver=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' ApolloHelper.app/Contents/Info.plist)
+          echo "ZIP=ApolloHelper-$ver-${GITHUB_SHA::7}.zip" >> "$GITHUB_ENV"
+      - run: ditto -c -k --keepParent ApolloHelper.app "$ZIP"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ApolloHelper
+          path: ${{ env.ZIP }}
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$ZIP" --repo "$GITHUB_REPOSITORY" --title "ApolloHelper $GITHUB_REF_NAME" --notes "Signed with Developer ID and notarized."
+
+      - name: Remove signing keychain
+        if: always() && env.SIGN == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true

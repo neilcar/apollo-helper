@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Build ApolloHelper.app, install it to ~/Applications, and keep it running via a
-# LaunchAgent. Safe to re-run (rebuilds and reloads).
+# Install ApolloHelper.app to ~/Applications and keep it running via a LaunchAgent.
+# Safe to re-run (replaces and reloads).
+#   ./install.sh             build here (ad-hoc signed) and install
+#   ./install.sh --release   install the latest signed, notarized GitHub release
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LABEL="local.apollo-helper"
@@ -8,10 +10,21 @@ APP_DIR="$HOME/Applications"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/apollo-helper.log"
 
-"$HERE/build.sh"
+if [[ "${1:-}" == "--release" ]]; then
+    dl=$(mktemp -d)
+    trap 'rm -rf "$dl"' EXIT
+    gh release download --repo neilcar/apollo-helper --pattern 'ApolloHelper-*.zip' --dir "$dl"
+    ditto -x -k "$dl"/ApolloHelper-*.zip "$dl"
+    SRC="$dl/ApolloHelper.app"
+    codesign --verify --strict --verbose=1 "$SRC"
+    spctl --assess --type execute --verbose=2 "$SRC"   # Developer ID + notarized
+else
+    "$HERE/build.sh"
+    SRC="$HERE/ApolloHelper.app"
+fi
 mkdir -p "$APP_DIR" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 rm -rf "$APP_DIR/ApolloHelper.app"
-cp -R "$HERE/ApolloHelper.app" "$APP_DIR/"
+ditto "$SRC" "$APP_DIR/ApolloHelper.app"
 
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>

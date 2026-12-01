@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Build ApolloHelper.app (ad-hoc signed) next to this script.
+# Build ApolloHelper.app next to this script.
+#   ./build.sh                                   ad-hoc signed (local use)
+#   SIGN_IDENTITY="Developer ID Application: ..." ./build.sh
+#                                                signed for distribution: hardened
+#                                                runtime + secure timestamp (CI does this,
+#                                                then notarizes; see .github/workflows)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="$HERE/ApolloHelper.app"
@@ -24,5 +29,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$APP"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - "$APP"
+else
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+fi
+codesign --verify --strict --verbose=1 "$APP"
 echo "built $APP"
